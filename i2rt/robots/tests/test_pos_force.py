@@ -617,3 +617,18 @@ def test_get_yam_robot_mit_gripper_stays_out_of_pos_force(monkeypatch: pytest.Mo
     chain = build_yam(monkeypatch, gripper_control_mode=ControlMode.MIT)
     chain.set_control_mode.assert_not_called()
     chain.set_pos_force_limits.assert_not_called()
+
+
+def test_get_yam_robot_mit_gripper_keeps_the_force_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    from i2rt.robots import get_robot
+
+    seen: dict = {}
+    real = get_robot.MotorChainRobot
+
+    def spy(*args: object, **kwargs: object) -> MotorChainRobot:
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(get_robot, "MotorChainRobot", spy)
+    build_yam(monkeypatch, gripper_control_mode=ControlMode.MIT)
+    assert seen["limit_gripper_force"] == 50.0

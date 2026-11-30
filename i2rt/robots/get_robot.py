@@ -634,6 +634,7 @@ def get_yam_robot(
             gripper_limits=gripper_limits,
             enable_gripper_calibration=gripper_needs_cal,
             gripper_type=gripper_type,
+            limit_gripper_force=50.0,
             **gripper_pos_force_kwargs,
         )
     return get_robot()
