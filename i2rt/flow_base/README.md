@@ -71,7 +71,7 @@ The exposed RJ45 network interface is preconfigured with static IP `172.6.2.20`.
 - The base has motion control limits with maximum acceleration constraints
 - When you release the joystick (sending 0 command), the base won't stop immediately due to physics
 - Always ensure the remote is awake when running API experiments - Left2 can override unexpected code behavior
-- Speed and acceleration settings can be adjusted in [flow_base_controller](flow_base_controller.py#L912-L913)
+- Jerk limits are controller arguments: `--max-jerk-linear` (4.0 m/s³) and `--max-jerk-angular` (15.0 rad/s³). They give S-curve ramps; lower values start and stop more gently and lengthen the stopping distance. Speed and acceleration limits are set in `flow_base_controller.py`
 
 ⚠️ **Warning**: Setting overly aggressive speed or acceleration parameters can cause system instability.
 
@@ -522,7 +522,7 @@ The backstop shares its threshold with the controller's caster-flip brake on pur
 
 Two more limits worth knowing: a motor stalled while *already* at the correct angle is not reported (there is nothing to track, and the caster is pointing correctly — it becomes visible the moment the commanded direction changes); and a fault that comes and goes is caught late or not at all, because a single conforming sample clears the timer. That bias is deliberate — a spurious stop at speed is worse than a delayed one.
 
-**On a trip** the log names the caster and its CAN id, prints a per-caster table of measured vs expected, and writes the last two seconds of steering data to `/tmp/caster-fault-<pid>.csv`. Then the base decelerates at the configured `max_accel` (~1.3 s from 1 m/s) rather than dropping to zero velocity, which at speed would be a skid stop on a base that already has one caster misbehaving. The ramp is bounded by a deadline derived from that caller's own `max_vel / max_accel`, so it fits whatever limits were configured; the log says which of the three endings happened — a clean deceleration, the deadline expiring, or the motor chain dying mid-ramp — because only the first is a controlled stop.
+**On a trip** the log names the caster and its CAN id, prints a per-caster table of measured vs expected, and writes the last two seconds of steering data to `/tmp/caster-fault-<pid>.csv`. Then the base decelerates at the configured `max_accel` and `max_jerk` (~1.45 s from 1 m/s at the defaults) rather than dropping to zero velocity, which at speed would be a skid stop on a base that already has one caster misbehaving. The ramp is bounded by a deadline derived from that caller's own `max_vel / max_accel + max_accel / max_jerk`, so it fits whatever limits were configured; the log says which of the three endings happened — a clean deceleration, the deadline expiring, or the motor chain dying mid-ramp — because only the first is a controlled stop.
 
 > ⚠️ **The casters have no parking brake.** Once the controller exits, nothing holds the base — on a slope it will roll.
 

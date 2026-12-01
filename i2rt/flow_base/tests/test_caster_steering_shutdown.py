@@ -427,3 +427,48 @@ def test_the_state_callback_also_runs_on_the_fault_exit_cycle(_fast_startup: Non
         assert callback.call_count == vehicle.update_state.call_count
     finally:
         vehicle.close()
+
+
+# --- jerk limit -------------------------------------------------------------------------------------
+
+
+def _velocity_ramp(vehicle: fbc.Vehicle, target: float, steps: int) -> np.ndarray:
+    """Step the vehicle's OTG toward an x velocity target and return the x velocity per cycle."""
+    vehicle.otg_inp.control_interface = fbc.ControlInterface.Velocity
+    vehicle.otg_inp.target_velocity = np.array([target, 0.0, 0.0])
+    out = []
+    for _ in range(steps):
+        vehicle.otg.update(vehicle.otg_inp, vehicle.otg_out)
+        vehicle.otg_out.pass_to_input(vehicle.otg_inp)
+        out.append(vehicle.otg_out.new_velocity[0])
+    return np.array(out)
+
+
+def test_a_jerk_limit_gives_a_continuous_acceleration_ramp() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(1.0, 1.0, 3.14), max_accel=(0.8, 0.8, 3.0), max_jerk=(4.0, 4.0, 15.0))
+    dt = vehicle.control_period
+    vel = _velocity_ramp(vehicle, 0.25, steps=int(1.0 / dt))
+    accel = np.diff(vel, prepend=0.0) / dt
+    jerk = np.diff(accel, prepend=0.0) / dt
+    assert vel[-1] == pytest.approx(0.25)
+    assert np.max(np.abs(accel)) <= 0.8 + 1e-6
+    assert np.max(np.abs(jerk)) <= 4.0 + 1e-3
+    # v / a + a / j = 0.3125 + 0.2 s to reach the target
+    assert np.argmax(vel >= 0.25 - 1e-6) * dt == pytest.approx(0.5125, abs=2 * dt)
+
+
+def test_without_a_jerk_limit_acceleration_steps_to_its_limit() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(1.0, 1.0, 3.14), max_accel=(0.8, 0.8, 3.0))
+    dt = vehicle.control_period
+    vel = _velocity_ramp(vehicle, 0.25, steps=10)
+    assert vel[0] / dt == pytest.approx(0.8)
+
+
+def test_the_stop_budget_includes_the_jerk_phase() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(2.0, 2.0, 3.14), max_accel=(0.8, 0.8, 3.0), max_jerk=(4.0, 4.0, 15.0))
+    assert vehicle._stop_budget == pytest.approx(fbc.STOP_MARGIN * (2.0 / 0.8 + 0.8 / 4.0))
+
+
+def test_a_non_positive_jerk_limit_is_rejected() -> None:
+    with pytest.raises(ValueError, match="max_jerk"):
+        _vehicle(FakeChain(), max_jerk=(1.0, 0.0, 4.0))
