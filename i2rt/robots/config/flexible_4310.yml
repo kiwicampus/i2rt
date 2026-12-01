@@ -44,8 +44,9 @@ last_joint_mount:
 
 # Gripper motor config
 motor_type: "DM4310"
-motor_kp: 20.0
-motor_kd: 0.5
+# MIT gains, kept low: stiff ones cause a high torque peak at full speed that can damage the fingers
+motor_kp: 3.0
+motor_kd: 0.15
 motor_direction: -1
 
 # Gripper limits (null = needs calibration)
