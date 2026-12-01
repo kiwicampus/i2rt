@@ -71,7 +71,7 @@ The exposed RJ45 network interface is preconfigured with static IP `172.6.2.20`.
 - The base has motion control limits with maximum acceleration constraints
 - When you release the joystick (sending 0 command), the base won't stop immediately due to physics
 - Always ensure the remote is awake when running API experiments - Left2 can override unexpected code behavior
-- Jerk limits are controller arguments: `--max-jerk-linear` (4.0 m/s³) and `--max-jerk-angular` (15.0 rad/s³). They give S-curve ramps; lower values start and stop more gently and lengthen the stopping distance. Speed and acceleration limits are set in `flow_base_controller.py`
+- Jerk limits are controller arguments: `--max-jerk-linear` (2.0 m/s³) and `--max-jerk-angular` (3.75 rad/s³). They give S-curve ramps; lower values start and stop more gently and lengthen the stopping distance. Speed and acceleration limits are set in `flow_base_controller.py`
 
 ⚠️ **Warning**: Setting overly aggressive speed or acceleration parameters can cause system instability.
 
@@ -185,7 +185,7 @@ If your FlowBase has a linear rail lift module installed, you can control it via
 
 **Available Methods:**
 - `get_linear_rail_state()` - Get position, velocity, limit-switch and calibration state
-- `set_linear_rail_velocity(velocity)` - Set linear velocity in m/s (positive = up; converted to motor rad/s server-side using the calibrated `meters_per_rad`)
+- `set_linear_rail_velocity(velocity)` - Set linear velocity in m/s (positive = up; converted to motor rad/s server-side using `meters_per_rad`)
 - `set_target_velocity([x, y, theta, rail_vel], frame)` - Combined base + rail control (4D; `rail_vel` in m/s)
 - `get_observation()` - Returns `{odometry, wheel_states, linear_rail}` (the `linear_rail` key is included only when `with_linear_rail=True`)
 
@@ -206,20 +206,20 @@ hard caps `1.0 / 1.0 / π / 1.0` (values outside `(0, cap]` raise `ValueError`).
   'lower_limit_triggered': False,
   'brake_on': False,
   'initialized': True,
-  'meters_per_rad': 0.159,                          # m/rad, signed
+  'meters_per_rad': 0.015522,                       # m/rad, fixed
 }
 ```
-`position.motor` / `velocity.motor` are the raw motor encoder readings (rad, rad/s). `position.linear` / `velocity.linear` are the corresponding linear quantities in m / m/s, derived from `meters_per_rad` captured at startup. Both are `None` until the rail has been calibrated.
+`position.motor` / `velocity.motor` are the raw motor encoder readings (rad, rad/s). `position.linear` / `velocity.linear` are the corresponding linear quantities in m / m/s, derived from the fixed `RAIL_METERS_PER_RAD` in `linear_rail_controller.py`. Both are `None` until the rail has homed.
 
-**Startup calibration:**
-- The rail drives up to the upper limit switch, captures the motor angle, then drives down to the lower limit switch and captures the motor angle again.
-- `meters_per_rad = total_stroke_m / (theta_upper - theta_lower)`, where `total_stroke_m` is the physical stroke between the two limits (default `1.0` m, configurable via `LinearRailVehicle(total_stroke_m=...)`).
-- The encoder is then zeroed at the lower limit, so `position.motor = 0` and `position.linear = 0` at the bottom of travel.
-- If either move times out (default 30 s) or `|theta_upper − theta_lower|` is too small to calibrate, initialization raises `RuntimeError` and the vehicle aborts rather than running uncalibrated.
+**Startup homing:**
+- The rail moves up at the homing speed until the upper limit switch triggers or 2 seconds have passed, then drives down to the lower limit switch.
+- The encoder is zeroed at the lower limit, so `position.motor = 0` and `position.linear = 0` at the bottom of travel.
+- `meters_per_rad` is the constant `RAIL_METERS_PER_RAD` (0.015522 m/rad, positive up), measured on the bench; the actuator is the same on every robot.
+- If the move down times out (default 30 s), initialization raises `RuntimeError` and the vehicle aborts rather than running unhomed.
 
 **Important Notes:**
-- API velocity commands are physical units: `x`/`y`/`rail_vel` in m/s, `theta` in rad/s. The server converts the rail command to motor rad/s using the calibrated `meters_per_rad`; only the gamepad's normalized sticks are scaled by the server's `max_vel` / `lift_max_vel_ms`. Homing speed remains motor rad/s.
-- Linear rail homes top-then-bottom and calibrates `meters_per_rad` on initialization
+- API velocity commands are physical units: `x`/`y`/`rail_vel` in m/s, `theta` in rad/s. The server converts the rail command to motor rad/s using `meters_per_rad`; only the gamepad's normalized sticks are scaled by the server's `max_vel` / `lift_max_vel_ms`. Homing speed remains motor rad/s.
+- Linear rail homes on initialization: a short move up, then down to the lower limit
 - Linear rail has limit switches that prevent movement beyond safe range
 - Velocity commands timeout after 0.25s of inactivity (safety feature)
 - Brake is automatically managed by the system (released on init, engaged on shutdown)
@@ -522,7 +522,7 @@ The backstop shares its threshold with the controller's caster-flip brake on pur
 
 Two more limits worth knowing: a motor stalled while *already* at the correct angle is not reported (there is nothing to track, and the caster is pointing correctly — it becomes visible the moment the commanded direction changes); and a fault that comes and goes is caught late or not at all, because a single conforming sample clears the timer. That bias is deliberate — a spurious stop at speed is worse than a delayed one.
 
-**On a trip** the log names the caster and its CAN id, prints a per-caster table of measured vs expected, and writes the last two seconds of steering data to `/tmp/caster-fault-<pid>.csv`. Then the base decelerates at the configured `max_accel` and `max_jerk` (~1.45 s from 1 m/s at the defaults) rather than dropping to zero velocity, which at speed would be a skid stop on a base that already has one caster misbehaving. The ramp is bounded by a deadline derived from that caller's own `max_vel / max_accel + max_accel / max_jerk`, so it fits whatever limits were configured; the log says which of the three endings happened — a clean deceleration, the deadline expiring, or the motor chain dying mid-ramp — because only the first is a controlled stop.
+**On a trip** the log names the caster and its CAN id, prints a per-caster table of measured vs expected, and writes the last two seconds of steering data to `/tmp/caster-fault-<pid>.csv`. Then the base decelerates at the configured `max_accel` and `max_jerk` (~1.65 s from 1 m/s at the defaults) rather than dropping to zero velocity, which at speed would be a skid stop on a base that already has one caster misbehaving. The ramp is bounded by a deadline derived from that caller's own `max_vel / max_accel + max_accel / max_jerk`, so it fits whatever limits were configured; the log says which of the three endings happened — a clean deceleration, the deadline expiring, or the motor chain dying mid-ramp — because only the first is a controlled stop.
 
 > ⚠️ **The casters have no parking brake.** Once the controller exits, nothing holds the base — on a slope it will roll.
 

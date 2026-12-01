@@ -911,7 +911,6 @@ class LinearRailVehicle(Vehicle):
         homing_timeout: float = 30.0,
         enable_linear_rail: bool = True,
         control_freq: float = CONTROL_FREQ,
-        total_stroke_m: float = 1.0,
         usb_gpio_device: Optional[str] = None,
         verify_motor_config: bool = True,
         check_caster_steering: bool = True,
@@ -936,9 +935,6 @@ class LinearRailVehicle(Vehicle):
             homing_timeout: Timeout for homing procedure (seconds)
             enable_linear_rail: Whether to enable linear rail. If False, only base (8 motors) will be initialized.
             control_freq: Control loop frequency in Hz (drives the OTG period and CAN bandwidth check).
-            total_stroke_m: Physical stroke between the rail's upper and lower limit switches,
-                in meters. Used by the startup top-then-bottom calibration to derive
-                meters_per_rad from the motor encoder.
             usb_gpio_device: Serial device path for the USB-GPIO converter on x86 (e.g.
                 "/dev/ttyUSB0"). Ignored on a Raspberry Pi (native GPIO). When None, the
                 backend keeps its default (/dev/ttyUSB0 or the I2RT_USB_GPIO_PORT env var).
@@ -1079,7 +1075,6 @@ class LinearRailVehicle(Vehicle):
                     rail_speed=lift_max_vel,
                     auto_home=False,  # Don't auto home yet, initialize GPIO first
                     homing_timeout=homing_timeout,
-                    total_stroke_m=total_stroke_m,
                 )
 
                 # Initialize GPIO early, before starting homing
@@ -1160,8 +1155,7 @@ class LinearRailVehicle(Vehicle):
 
         Args:
             velocity: Target linear velocity in m/s (positive = up). Converted to motor
-                rad/s using the signed calibration factor meters_per_rad, so the sign
-                stays correct regardless of motor direction.
+                rad/s using the rail's meters_per_rad.
         """
         if self.linear_rail is None:
             logger.warning("Linear rail not available, ignoring velocity command")
@@ -1231,9 +1225,9 @@ if __name__ == "__main__":
         """Serial device for the USB-GPIO converter; REQUIRED with --linear-rail on x86. Ignored on a Raspberry Pi (native GPIO)."""
         verify_motor_config: bool = True
         """Check every motor's type (gear ratio), control mode and PMAX/VMAX/TMAX before opening the chain. A wrong control mode is written and saved to Flash; a wrong gear ratio means the wrong part is fitted and always refuses; wrong scaling is only reported, and blocks the launch on a steering motor."""
-        max_jerk_linear: float = 4.0
+        max_jerk_linear: float = 2.0
         """Base jerk limit on x and y, m/s^3. Lower values give softer starts and stops."""
-        max_jerk_angular: float = 15.0
+        max_jerk_angular: float = 3.75
         """Base jerk limit on yaw, rad/s^3."""
         check_caster_steering: bool = True
         """While moving, check the four steering motors are executing their commands. On a fault the base ramps to a stop and this exits 2. Cannot detect a wrong steering zero or STEERING_DIRECTION -- see the flow_base README."""

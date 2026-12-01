@@ -17,6 +17,9 @@ UPPER_LIMIT_GPIO = 5  # Upper limit GPIO
 LOWER_LIMIT_GPIO = 6  # Lower limit GPIO
 HOMING_SPEED_RATIO = 0.5
 HOMING_TIMEOUT = 30.0  # Timeout for homing procedure in seconds
+HOMING_UP_DURATION = 2.0  # Longest upward move before homing down, in seconds
+# Rail travel per motor radian, positive up. Bench measured: 0.50 m of travel took 32.212 rad.
+RAIL_METERS_PER_RAD = 0.015522
 COMMAND_TIMEOUT = 0.25  # Timeout for command stream (2.5 * POLICY_CONTROL_PERIOD, where POLICY_CONTROL_PERIOD = 0.1s)
 
 # Mapping from the BCM pin constants above to the USB-GPIO converter's 1-based
@@ -139,7 +142,6 @@ class LinearRailController:
         rail_speed: float = 14.0,
         auto_home: bool = True,  # Automatically start homing after initialization
         homing_timeout: float = HOMING_TIMEOUT,  # Timeout for homing procedure in seconds
-        total_stroke_m: float = 1.0,
     ):
         """Initialize linear rail controller
 
@@ -148,15 +150,11 @@ class LinearRailController:
             rail_speed: Maximum rail speed in rad/s
             auto_home: Whether to automatically home after initialization
             homing_timeout: Timeout for homing procedure in seconds
-            total_stroke_m: Physical stroke between upper and lower limit switches, in meters.
-                Used during the top-then-bottom startup calibration to convert motor radians
-                into linear meters: meters_per_rad = total_stroke_m / (theta_upper - theta_lower).
         """
         self.single_motor_control_interface = single_motor_control_interface
         self.rail_speed = rail_speed
         self.auto_home = auto_home
         self.homing_timeout = homing_timeout
-        self.total_stroke_m = total_stroke_m
         self.meters_per_rad: Optional[float] = None
 
         self.initialized = False
@@ -301,55 +299,31 @@ class LinearRailController:
             logger.error(f"Failed to {action} brake: {e}")
 
     def _initialize_linear_rail(self) -> None:
-        """Calibrate linear rail by driving to the upper limit, then the lower limit.
+        """Home the linear rail: a short move up, then down to the lower limit, zeroed there.
 
-        Captures the motor angle at each limit, computes meters_per_rad assuming the
-        physical stroke between limits is ``self.total_stroke_m``, then zeroes the
-        encoder at the lower limit so encoder 0 corresponds to the bottom of travel.
+        The move up ends at the upper limit or after HOMING_UP_DURATION, whichever comes first.
         """
         try:
             # Release brake before any motion
             self.set_brake(engaged=False)
 
-            # Phase 1: drive to upper limit (skip if already triggered there)
+            # Phase 1: short move up (skip if already at the upper limit)
             with self._lock:
                 already_at_upper = self.upper_limit_triggered
             if not already_at_upper:
-                self._move_until_limit(direction="up")
-            time.sleep(0.2)  # settle so the encoder reading is stable
-            theta_upper = self.single_motor_control_interface.get_state().pos
+                self._move_until_limit(direction="up", max_duration=HOMING_UP_DURATION)
 
             # Phase 2: drive to lower limit (skip if already triggered there)
             with self._lock:
                 already_at_lower = self.lower_limit_triggered
             if not already_at_lower:
                 self._move_until_limit(direction="down")
-            time.sleep(0.2)
-            theta_lower = self.single_motor_control_interface.get_state().pos
+            time.sleep(0.2)  # settle so the encoder reading is stable
 
-            # Phase 3: compute meters-per-radian from the captured motor angles.
-            # Sign of delta is whatever motor_direction yields; carrying it through gives a
-            # signed conversion factor so linear_pos = motor_pos * meters_per_rad always
-            # grows from 0 (bottom) to total_stroke_m (top) regardless of motor direction.
-            delta = theta_upper - theta_lower
-            if abs(delta) < 1e-3:
-                raise RuntimeError(
-                    f"Linear-rail calibration failed: |theta_upper - theta_lower| = "
-                    f"{abs(delta):.6f} rad is too small to calibrate "
-                    f"(theta_upper={theta_upper:.3f}, theta_lower={theta_lower:.3f})"
-                )
-            with self._lock:
-                self.meters_per_rad = self.total_stroke_m / delta
-            logger.info(
-                f"Linear rail calibrated: theta_upper={theta_upper:.3f} rad, "
-                f"theta_lower={theta_lower:.3f} rad, delta={delta:.3f} rad, "
-                f"meters_per_rad={self.meters_per_rad:.6f} m/rad "
-                f"(stroke={self.total_stroke_m:.3f} m)"
-            )
-
-            # Phase 4: zero encoder at lower limit so encoder 0 == bottom of travel
+            # Phase 3: zero encoder at lower limit so encoder 0 == bottom of travel
             self._set_home_zero()
             with self._lock:
+                self.meters_per_rad = RAIL_METERS_PER_RAD
                 self.initialized = True
 
         except Exception as e:
@@ -364,8 +338,10 @@ class LinearRailController:
                 self._homing_start_time = None
             raise  # Re-raise the exception (timeout RuntimeError or other errors)
 
-    def _move_until_limit(self, direction: Literal["up", "down"]) -> None:
+    def _move_until_limit(self, direction: Literal["up", "down"], max_duration: Optional[float] = None) -> None:
         """Drive the rail until the corresponding limit switch triggers, or time out.
+
+        With max_duration the move also ends, without error, once that many seconds have passed.
 
         Continuously re-applies the homing velocity (every 50 ms) so the base controller's
         own ``set_commands`` calls don't race-overwrite the rail motor's velocity. Sets
@@ -405,6 +381,10 @@ class LinearRailController:
                     elapsed = current_time - start_time
                     logger.info(f"{direction.capitalize()} limit reached in {elapsed:.1f}s")
                     return
+                if max_duration is not None and current_time - start_time >= max_duration:
+                    self.single_motor_control_interface.set_velocity(0.0)
+                    logger.info(f"Stopped moving {direction} after {max_duration:.1f}s without reaching the limit")
+                    return
 
                 time.sleep(0.01)
 
@@ -438,8 +418,8 @@ class LinearRailController:
         Returns position and velocity in BOTH units:
           - position.motor / velocity.motor: motor encoder in rad / rad/s.
           - position.linear / velocity.linear: linear travel in m / m/s, derived from
-            ``meters_per_rad`` captured during startup calibration. ``None`` until the
-            controller is calibrated (e.g. when ``auto_home=False``).
+            ``RAIL_METERS_PER_RAD``. ``None`` until the rail has homed (e.g. when
+            ``auto_home=False``).
         """
         motor_state = self.single_motor_control_interface.get_state()
 
