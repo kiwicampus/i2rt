@@ -294,6 +294,16 @@ class FrameType(Enum):
     LOCAL = "local"
 
 
+def _validated_max_jerk(max_jerk: Optional[Tuple[float, float, float]]) -> Optional[np.ndarray]:
+    """The jerk limit as an array, or None when unlimited; raises unless every axis is positive."""
+    if max_jerk is None:
+        return None
+    jerk = np.array(max_jerk)
+    if not np.all(jerk > 0):
+        raise ValueError(f"max_jerk must be positive on every axis, got {max_jerk}")
+    return jerk
+
+
 class Vehicle(Robot):
     def __init__(
         self,
@@ -331,9 +341,7 @@ class Vehicle(Robot):
         # which numpy resolves silently to a_max. --max-linear/--max-angular reach here from a CLI.
         if not np.all(self.max_accel > 0) or not np.all(self.max_vel > 0):
             raise ValueError(f"max_vel and max_accel must be positive on every axis, got {max_vel} and {max_accel}")
-        self.max_jerk = None if max_jerk is None else np.array(max_jerk)
-        if self.max_jerk is not None and not np.all(self.max_jerk > 0):
-            raise ValueError(f"max_jerk must be positive on every axis, got {max_jerk}")
+        self.max_jerk = _validated_max_jerk(max_jerk)
         self.control_freq = control_freq
         self.control_period = 1.0 / control_freq
         # Only a chain we opened ourselves is ours to shut down in close(); a caller who handed us a
@@ -944,6 +952,8 @@ class LinearRailVehicle(Vehicle):
                 See i2rt/flow_base/caster_steering_check.py.
             state_callback: Called by the control loop after every state update; see Vehicle.
         """
+        # Reject a bad jerk limit here: past this point the constructor energises every motor.
+        _validated_max_jerk(vehicle_max_jerk)
         # Take the single-instance lock before opening CAN. Vehicle.__init__ also calls this, but only
         # from super().__init__() below -- by which point this constructor has already energized every
         # motor and released the rail brake. create_pid_file is idempotent for the same PID.

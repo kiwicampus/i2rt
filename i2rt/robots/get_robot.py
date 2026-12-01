@@ -358,7 +358,7 @@ def get_yam_robot(
         gripper_control_mode: ``ControlMode.POS_FORCE`` hands gripper speed and current limiting to the
             motor firmware on a ``"pd"`` CAN chain; OSC, EtherCAT and sim keep the MIT gripper.
         gripper_max_vel, gripper_max_move_torque, gripper_hold_force, gripper_kp_pos: POS_FORCE
-            limits; None takes the gripper type's defaults (see MotorChainRobot).
+            limits; None takes the values of the gripper config's pos_force section.
         control_mode: ``"pd"`` (MotorChainRobot, or SimRobot in sim) on every arm. The 7-DOF arms
             also take ``"osc"`` and ``"osc_full"``, Arm7OSC's ``kinematic`` and ``full``
             operational-space modes; in sim those run Arm7OSC against a SimMotorChain plant. The

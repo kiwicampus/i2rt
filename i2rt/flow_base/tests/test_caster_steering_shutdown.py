@@ -472,3 +472,12 @@ def test_the_stop_budget_includes_the_jerk_phase() -> None:
 def test_a_non_positive_jerk_limit_is_rejected() -> None:
     with pytest.raises(ValueError, match="max_jerk"):
         _vehicle(FakeChain(), max_jerk=(1.0, 0.0, 4.0))
+
+
+def test_the_rail_vehicle_rejects_a_bad_jerk_limit_before_opening_the_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened = []
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: opened.append(kwargs))
+    monkeypatch.setattr(fbc, "create_pid_file", lambda name: opened.append(name))
+    with pytest.raises(ValueError, match="max_jerk"):
+        fbc.LinearRailVehicle(channel="can_test", auto_start=False, vehicle_max_jerk=(4.0, 4.0, 0.0))
+    assert opened == []

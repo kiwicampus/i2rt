@@ -226,12 +226,7 @@ def feed(detector: GripperClogDetector, clock: FakeClock, eff: float, duration: 
     return clogged
 
 
-MOTORISED_GRIPPERS = [
-    GripperType.CRANK_4310,
-    GripperType.LINEAR_4310,
-    GripperType.LINEAR_3507,
-    GripperType.FLEXIBLE_4310,
-]
+MOTORISED_GRIPPERS = [g for g in GripperType if not g.is_teaching_handle and g != GripperType.NO_GRIPPER]
 
 
 def test_every_motorised_gripper_config_has_the_pos_force_section() -> None:
@@ -615,7 +610,6 @@ def build_yam(monkeypatch: pytest.MonkeyPatch, **kwargs: object) -> RecordingCha
     return RecordingChain.last
 
 
-MOTORISED_GRIPPERS = [g for g in GripperType if not g.is_teaching_handle and g != GripperType.NO_GRIPPER]
 ARMS = [ArmType(name) for name in ArmType.available_arms() if name != ArmType.NO_ARM.value]
 
 
@@ -657,3 +651,14 @@ def test_get_yam_robot_mit_gripper_keeps_the_force_limiter(monkeypatch: pytest.M
     monkeypatch.setattr(get_robot, "MotorChainRobot", spy)
     build_yam(monkeypatch, gripper_control_mode=ControlMode.MIT)
     assert seen["limit_gripper_force"] == 50.0
+
+
+def test_a_pos_force_section_without_hold_force_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    params = dict(GripperType.LINEAR_4310.get_pos_force_params(ARM))
+    del params["hold_force"]
+    monkeypatch.setattr(GripperType, "get_pos_force_params", lambda self, arm_type: params)
+    with pytest.raises(ValueError, match="hold_force"):
+        build_yam(monkeypatch)
+    # an explicit limit stands in for the missing key
+    chain = build_yam(monkeypatch, gripper_hold_force=20.0)
+    assert chain.set_pos_force_limits.called
