@@ -46,6 +46,7 @@ class _GripperHWConfig:
     # -- moving it would move the joint's axis line -- so the offset lives here instead.
     gripper_pos: Optional[str] = None
     gripper_quat: Optional[str] = None
+    pos_force_params: Optional[dict] = None  # raw pos_force section from YAML
 
 
 @lru_cache(maxsize=None)
@@ -112,6 +113,7 @@ def _load_gripper_config(gripper_type_value: str, arm_type: "ArmType") -> _Gripp
         limiter_params=raw.get("limiter"),
         gripper_pos=j_mount.get("gripper_pos"),
         gripper_quat=j_mount.get("gripper_quat"),
+        pos_force_params=raw.get("pos_force"),
     )
 
     logger.info(f"  motor_type:          {cfg.motor_type}")
@@ -121,6 +123,7 @@ def _load_gripper_config(gripper_type_value: str, arm_type: "ArmType") -> _Gripp
     logger.info(f"  needs_calibration:   {cfg.needs_calibration}")
     logger.info(f"  motor_direction:     {cfg.motor_direction}")
     logger.info(f"  limiter_params:      {cfg.limiter_params}")
+    logger.info(f"  pos_force_params:    {cfg.pos_force_params}")
 
     return cfg
 
@@ -593,12 +596,6 @@ class ArmType(enum.Enum):
         return get_arm_xml_path(self.family, self.version)
 
 
-GRIPPER_FRICTION_TORQUE = 0.3  # Nm of transmission friction added on top of the hold force torque
-# POS_FORCE clog thresholds in jaw force (N); through the linear gripper map, about 0.29 and 0.15 Nm
-GRIPPER_CLOG_FORCE = 20.0
-GRIPPER_CLOG_RELEASE_FORCE = 10.0
-
-
 class GripperType(enum.Enum):
     CRANK_4310 = "crank_4310"  # a 4310 motor with a crank
     LINEAR_3507 = "linear_3507"  # a 3507 motor with a linear actuator
@@ -714,17 +711,12 @@ class GripperType(enum.Enum):
             fn,
         )
 
-    def get_gripper_max_vel(self) -> float:
-        """POS_FORCE gripper speed limit in normalized strokes per second."""
-        return 4.5
-
-    def get_gripper_move_torque(self) -> float:
-        """POS_FORCE motor torque cap (Nm) while the gripper moves unblocked."""
-        return 1.5
-
-    def get_gripper_hold_force(self) -> float:
-        """POS_FORCE jaw force (N) while the gripper is blocked."""
-        return 30.0
+    def get_pos_force_params(self, arm_type: "ArmType") -> Dict[str, float]:
+        """The gripper config's pos_force section: firmware speed, torque and jaw force settings."""
+        params = _load_gripper_config(self.value, arm_type).pos_force_params
+        if params is None:
+            raise ValueError(f"{self.value}.yml has no pos_force section, so this gripper cannot run in POS_FORCE")
+        return params
 
     def torque_to_current_pu(self, torque: float, arm_type: "ArmType") -> float:
         """POS_FORCE current, per unit of the motor Imax, for a motor torque (Nm)."""
@@ -741,7 +733,8 @@ class GripperType(enum.Enum):
 
     def force_to_torque(self, gripper_force: float, current_angle: float, arm_type: "ArmType") -> float:
         """Motor torque (Nm) for gripper_force (N) at the raw motor angle, friction included."""
-        return gripper_force * self.torque_per_newton(current_angle, arm_type) + GRIPPER_FRICTION_TORQUE
+        friction_torque = self.get_pos_force_params(arm_type)["friction_torque"]
+        return gripper_force * self.torque_per_newton(current_angle, arm_type) + friction_torque
 
     def force_to_current_pu(self, gripper_force: float, current_angle: float, arm_type: "ArmType") -> float:
         """POS_FORCE current, per unit of the motor Imax, for gripper_force (N) at the raw motor angle."""
@@ -1013,14 +1006,19 @@ class GripperClogDetector:
         gripper_type: GripperType,
         arm_type: "ArmType",
         average_torque_window: float = 0.05,  # in seconds
-        clog_force_threshold: float = GRIPPER_CLOG_FORCE,  # jaw force in N
-        clog_release_threshold: float = GRIPPER_CLOG_RELEASE_FORCE,  # jaw force in N
+        clog_force_threshold: Optional[float] = None,  # jaw force in N; None: gripper config's
+        clog_release_threshold: Optional[float] = None,  # jaw force in N; None: gripper config's
     ):
+        params = gripper_type.get_pos_force_params(arm_type)
         self.gripper_type = gripper_type
         self.arm_type = arm_type
         self.average_torque_window = average_torque_window
-        self.clog_force_threshold = clog_force_threshold
-        self.clog_release_threshold = clog_release_threshold
+        self.clog_force_threshold = (
+            params["clog_force_threshold"] if clog_force_threshold is None else clog_force_threshold
+        )
+        self.clog_release_threshold = (
+            params["clog_release_threshold"] if clog_release_threshold is None else clog_release_threshold
+        )
         self.clog_speed_threshold = self.gripper_type.get_gripper_limiter_params(arm_type)[1]
         self._is_clogged = False
         self._past_gripper_force_buffer = LockFreeCircularBuffer(maxsize=1000)

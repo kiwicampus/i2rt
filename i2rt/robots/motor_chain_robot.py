@@ -135,11 +135,11 @@ class MotorChainRobot(Robot):
         gripper_limits: Optional[np.ndarray] = None,  # [closed, open]
         limit_gripper_force: float = -1,  # whether to limit the gripper effort when it is blocked. -1 means no limit.
         gripper_control_mode: str = ControlMode.MIT,  # ControlMode.POS_FORCE lets the motor firmware cap speed and current
-        gripper_hold_force: float = -1,  # POS_FORCE jaw force (N) when blocked; <= 0 means no limit
+        gripper_hold_force: Optional[float] = None,  # POS_FORCE blocked jaw force (N); None: config's, <= 0: no limit
         gripper_max_move_torque: Optional[float] = None,  # POS_FORCE moving torque cap (Nm); None: type default
         gripper_max_vel: Optional[float] = None,  # POS_FORCE speed cap (strokes/s); None: gripper type's
         gripper_kp_pos: Optional[float] = None,  # POS_FORCE firmware position gain (KP_APR); None keeps the motor's
-        gripper_open_inset: float = 0.01,  # POS_FORCE: open limit sits this stroke fraction inside the stop
+        gripper_open_inset: Optional[float] = None,  # POS_FORCE open limit inset, stroke fraction; None: config's
         clip_motor_torque: float = np.inf,  # clip the offset motor torque, real motor torque can still still be larger than this setting depending on the motor onboard PID loop
         gripper_type: GripperType = GripperType.LINEAR_4310,
         arm_type: ArmType = ArmType.YAM,
@@ -171,6 +171,9 @@ class MotorChainRobot(Robot):
             f"gripper_control_mode must be MIT or POS_FORCE, got {gripper_control_mode}"
         )
         self._gripper_pos_force = gripper_index is not None and gripper_control_mode == ControlMode.POS_FORCE
+        pos_force_params = gripper_type.get_pos_force_params(arm_type) if self._gripper_pos_force else {}
+        if gripper_open_inset is None:
+            gripper_open_inset = pos_force_params.get("open_inset", 0.0)
         self.temp_record_flag = temp_record_flag
 
         # make sure kp, kd are float number not int
@@ -281,12 +284,14 @@ class MotorChainRobot(Robot):
                 total_dofs=len(motor_chain),
             )
 
-        self._gripper_hold_force = gripper_hold_force
+        self._gripper_hold_force = (
+            pos_force_params.get("hold_force", -1.0) if gripper_hold_force is None else gripper_hold_force
+        )
         if self._gripper_pos_force:
             self._gripper_move_torque = (
-                gripper_type.get_gripper_move_torque() if gripper_max_move_torque is None else gripper_max_move_torque
+                pos_force_params["move_torque"] if gripper_max_move_torque is None else gripper_max_move_torque
             )
-            self._gripper_max_vel = gripper_type.get_gripper_max_vel() if gripper_max_vel is None else gripper_max_vel
+            self._gripper_max_vel = pos_force_params["max_vel"] if gripper_max_vel is None else gripper_max_vel
             self._gripper_kp_pos = gripper_kp_pos
             self._gripper_clog_detector = GripperClogDetector(gripper_type=gripper_type, arm_type=arm_type)
             self._gripper_pos_force_limits: Optional[Tuple[float, float]] = None

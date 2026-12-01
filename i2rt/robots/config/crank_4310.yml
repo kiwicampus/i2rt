@@ -61,3 +61,13 @@ limiter:
   gripper_open_angle: 2.96705973     # 170/180*pi
   gripper_stroke: 0.071
   motor_reading_offset: 0.174
+
+# Firmware position and force mode (POS_FORCE) config
+pos_force:
+  max_vel: 4.5                  # speed cap, strokes/s
+  move_torque: 1.5              # motor torque cap while moving, Nm
+  hold_force: 30.0              # jaw force while blocked, N
+  friction_torque: 0.3          # transmission friction added to the hold torque, Nm
+  clog_force_threshold: 20.0    # jaw force that latches a stall, N
+  clog_release_threshold: 10.0  # jaw force that releases it, N
+  open_inset: 0.01              # open limit sits this stroke fraction inside the stop

@@ -19,8 +19,6 @@ from i2rt.motor_drivers.utils import ReceiveMode
 from i2rt.robots import motor_chain_robot, utils
 from i2rt.robots.motor_chain_robot import MotorChainRobot
 from i2rt.robots.utils import (
-    GRIPPER_CLOG_FORCE,
-    GRIPPER_CLOG_RELEASE_FORCE,
     ArmType,
     GripperClogDetector,
     GripperType,
@@ -228,11 +226,37 @@ def feed(detector: GripperClogDetector, clock: FakeClock, eff: float, duration: 
     return clogged
 
 
-def test_gripper_type_values() -> None:
-    for gripper_type in [GripperType.CRANK_4310, GripperType.LINEAR_4310, GripperType.LINEAR_3507]:
-        assert gripper_type.get_gripper_max_vel() == 4.5
-        assert gripper_type.get_gripper_move_torque() == 1.5
-        assert gripper_type.get_gripper_hold_force() == 30.0
+MOTORISED_GRIPPERS = [
+    GripperType.CRANK_4310,
+    GripperType.LINEAR_4310,
+    GripperType.LINEAR_3507,
+    GripperType.FLEXIBLE_4310,
+]
+
+
+def test_every_motorised_gripper_config_has_the_pos_force_section() -> None:
+    for gripper_type in MOTORISED_GRIPPERS:
+        assert gripper_type.get_pos_force_params(ARM) == dict(
+            max_vel=4.5,
+            move_torque=1.5,
+            hold_force=30.0,
+            friction_torque=0.3,
+            clog_force_threshold=20.0,
+            clog_release_threshold=10.0,
+            open_inset=0.01,
+        )
+
+
+def test_gripper_without_pos_force_section_is_rejected() -> None:
+    with pytest.raises(ValueError, match="no pos_force section"):
+        GripperType.NO_GRIPPER.get_pos_force_params(ARM)
+
+
+def test_clog_detector_thresholds_come_from_the_config_unless_overridden() -> None:
+    overridden = GripperClogDetector(GripperType.LINEAR_4310, ARM, clog_force_threshold=5.0)
+    assert overridden.clog_force_threshold == 5.0
+    assert overridden.clog_release_threshold == 10.0
+    for gripper_type in MOTORISED_GRIPPERS:
         detector = GripperClogDetector(gripper_type, ARM)
         assert detector.clog_force_threshold == 20.0
         assert detector.clog_release_threshold == 10.0
@@ -247,8 +271,9 @@ def test_linear_thresholds_match_effort_in_nm() -> None:
     for effort in (0.29, 0.15):
         force = GripperType.LINEAR_4310.effort_to_force(effort, current_angle=3.0, arm_type=ARM)
         assert force == pytest.approx(effort / LINEAR_NM_PER_N)
-    assert GRIPPER_CLOG_FORCE * LINEAR_NM_PER_N == pytest.approx(0.29, abs=0.005)
-    assert GRIPPER_CLOG_RELEASE_FORCE * LINEAR_NM_PER_N == pytest.approx(0.15, abs=0.005)
+    params = GripperType.LINEAR_4310.get_pos_force_params(ARM)
+    assert params["clog_force_threshold"] * LINEAR_NM_PER_N == pytest.approx(0.29, abs=0.005)
+    assert params["clog_release_threshold"] * LINEAR_NM_PER_N == pytest.approx(0.15, abs=0.005)
 
 
 def test_linear_hold_torque_is_position_independent() -> None:

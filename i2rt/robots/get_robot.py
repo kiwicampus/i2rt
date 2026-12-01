@@ -389,9 +389,7 @@ def get_yam_robot(
     if gripper_control_mode == ControlMode.POS_FORCE and control_mode == "pd" and not ethercat:
         gripper_pos_force_kwargs = dict(
             gripper_control_mode=ControlMode.POS_FORCE,
-            gripper_hold_force=(
-                gripper_type.get_gripper_hold_force() if gripper_hold_force is None else gripper_hold_force
-            ),
+            gripper_hold_force=gripper_hold_force,
             gripper_max_move_torque=gripper_max_move_torque,
             gripper_max_vel=gripper_max_vel,
             gripper_kp_pos=gripper_kp_pos,
