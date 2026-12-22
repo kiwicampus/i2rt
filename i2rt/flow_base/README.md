@@ -216,6 +216,7 @@ hard caps `1.0 / 1.0 / π / 1.0` (values outside `(0, cap]` raise `ValueError`).
 - The encoder is zeroed at the lower limit, so `position.motor = 0` and `position.linear = 0` at the bottom of travel.
 - `meters_per_rad` defaults to `RAIL_METERS_PER_RAD` (0.015522 m/rad, positive up), measured on the bench. Override it with `--rail-meters-per-rad`.
 - With `--rail-total-stroke-m <m>` the rail instead drives up to the upper limit switch, then down to the lower one, and computes `meters_per_rad` from that stroke. This replaces `--rail-meters-per-rad`.
+- `FlowBaseSupervisorClient.start(rail_meters_per_rad=..., rail_total_stroke_m=...)` launches the controller with these flags. The reply repeats the values in effect; it omits them when the controller was started outside the supervisor.
 - If a move to a limit switch times out (default 30 s each), initialization raises `RuntimeError` and the vehicle aborts rather than running unhomed.
 
 **Important Notes:**

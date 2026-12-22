@@ -19,6 +19,9 @@ Design notes:
   controller's ``create_pid_file``) so a controller launched manually (desktop
   icon / SSH) is detected and reported as ``already_running`` rather than
   double-spawned.
+- ``start`` optionally takes the linear rail calibration, which becomes the
+  controller's ``--rail-meters-per-rad`` / ``--rail-total-stroke-m`` flags, and
+  replies with the values the running controller was launched with.
 - The corresponding :class:`FlowBaseSupervisorClient` lives in this module so all
   supervisor RPC detail is in one place (symmetric with ``FlowBaseClient``).
 """
@@ -26,6 +29,7 @@ Design notes:
 import argparse
 import atexit
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -52,6 +56,12 @@ _CONTROLLER_PID_FILE = Path("/tmp/base-controller.pid")
 _DEFAULT_VENV = os.getenv("FLOW_BASE_VENV", "/home/i2rt/JH_i2rt/JH_i2rt")
 _DEFAULT_ROOT = os.getenv("FLOW_BASE_ROOT", "/home/i2rt/JH_i2rt")
 _DEFAULT_CHANNEL = os.getenv("FLOW_BASE_CHANNEL", "can0")
+
+# Rail calibration keys of the start request and reply, with the controller flag of each.
+_RAIL_FLAGS = {
+    "rail_meters_per_rad": "--rail-meters-per-rad",
+    "rail_total_stroke_m": "--rail-total-stroke-m",
+}
 
 # Seconds to wait for a SIGTERM'd controller to exit before escalating to SIGKILL.
 _DEFAULT_STOP_GRACE_S = 10.0
@@ -84,11 +94,32 @@ def _read_controller_pid() -> Optional[int]:
     return pid
 
 
+def parse_rail_calibration(request: Any) -> Dict[str, Optional[float]]:
+    """Read the rail calibration from a start request; None means the controller's default.
+
+    Raises:
+        ValueError: If a given value is not a positive finite number.
+    """
+    request = request if isinstance(request, dict) else {}
+    values: Dict[str, Optional[float]] = {}
+    for key in _RAIL_FLAGS:
+        raw = request.get(key)
+        try:
+            value = None if raw is None else float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a number, got {raw!r}") from None
+        if value is not None and not (math.isfinite(value) and value > 0.0):
+            raise ValueError(f"{key} must be positive and finite, got {value}")
+        values[key] = value
+    return values
+
+
 def build_controller_command(
     venv: str,
     root: str,
     channel: str,
     no_linear_rail: bool = False,
+    rail_calibration: Optional[Dict[str, Optional[float]]] = None,
 ) -> List[str]:
     """Build the shell command that launches flow_base_controller.py.
 
@@ -101,6 +132,7 @@ def build_controller_command(
         root: Repository root placed on PYTHONPATH and used to locate the script.
         channel: CAN channel passed to the controller (e.g. "can0").
         no_linear_rail: When True, launch base only; otherwise pass --linear-rail.
+        rail_calibration: Output of parse_rail_calibration; None values add no flag.
 
     Returns:
         A command list suitable for subprocess.Popen (a single bash -lc invocation).
@@ -108,6 +140,9 @@ def build_controller_command(
     script = f"{root}/i2rt/flow_base/flow_base_controller.py"
     inner = f"source {venv}/bin/activate && PYTHONPATH={root} python {script} --channel {channel}"
     inner += " --no-linear-rail" if no_linear_rail else " --linear-rail"
+    for key, value in (rail_calibration or {}).items():
+        if value is not None:
+            inner += f" {_RAIL_FLAGS[key]} {value!r}"
     return ["bash", "-lc", inner]
 
 
@@ -118,8 +153,19 @@ class ControllerProcess:
     public method takes an internal lock.
     """
 
-    def __init__(self, command: List[str], stop_grace_s: float = _DEFAULT_STOP_GRACE_S):
-        self._command = command
+    def __init__(
+        self,
+        venv: str,
+        root: str,
+        channel: str,
+        no_linear_rail: bool = False,
+        stop_grace_s: float = _DEFAULT_STOP_GRACE_S,
+    ):
+        self._venv = venv
+        self._root = root
+        self._channel = channel
+        self._no_linear_rail = no_linear_rail
+        self._rail_calibration: Dict[str, Optional[float]] = {}  # of the child in _proc
         self._stop_grace_s = stop_grace_s
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
@@ -133,23 +179,43 @@ class ControllerProcess:
             return True, pid
         return False, None
 
-    def start(self) -> Dict[str, Any]:
+    def start(self, request: Any = None) -> Dict[str, Any]:
         """Spawn the controller if not already running.
 
+        Never raises on a bad request: portal closes the server when a handler raises.
+
+        Args:
+            request: Optional dict with rail_meters_per_rad and rail_total_stroke_m.
+
         Returns:
-            {"started": bool, "already_running": bool, "pid": int|None}.
+            {"started": bool, "already_running": bool, "pid": int|None}, plus the rail
+            values the controller was launched with (None: its default) when this
+            supervisor launched it, or "error" when the request is refused.
         """
+        try:
+            calibration = parse_rail_calibration(request)
+        except ValueError as e:
+            logger.error("start: refused: %s", e)
+            return {"started": False, "already_running": False, "pid": None, "error": str(e)}
+        if self._no_linear_rail:
+            calibration = dict.fromkeys(calibration)
         with self._lock:
             running, pid = self._is_running_locked()
             if running:
                 logger.info("start: controller already running (pid %s)", pid)
-                return {"started": False, "already_running": True, "pid": pid}
-            logger.info("start: launching controller: %s", " ".join(self._command))
+                owned = self._proc is not None and self._proc.poll() is None
+                launched_with = self._rail_calibration if owned else {}
+                return {"started": False, "already_running": True, "pid": pid, **launched_with}
+            command = build_controller_command(
+                self._venv, self._root, self._channel, self._no_linear_rail, calibration
+            )
+            logger.info("start: launching controller: %s", " ".join(command))
             # start_new_session=True puts the child in its own process group so a
             # later SIGTERM to the group reaches the controller (and any shell
             # subprocesses it spawned).
-            self._proc = subprocess.Popen(self._command, start_new_session=True)
-            return {"started": True, "already_running": False, "pid": self._proc.pid}
+            self._proc = subprocess.Popen(command, start_new_session=True)
+            self._rail_calibration = calibration
+            return {"started": True, "already_running": False, "pid": self._proc.pid, **calibration}
 
     def stop(self) -> Dict[str, Any]:
         """SIGTERM the controller (escalating to SIGKILL after a grace period).
@@ -229,9 +295,18 @@ class FlowBaseSupervisorClient:
     def __init__(self, host: str = "localhost", port: int = SUPERVISOR_DEFAULT_PORT):
         self.client = portal.Client(f"{host}:{port}")
 
-    def start(self) -> Any:
-        """Ask the supervisor to spawn the controller (idempotent)."""
-        return self.client.start({}).result()
+    def start(
+        self,
+        rail_meters_per_rad: Optional[float] = None,
+        rail_total_stroke_m: Optional[float] = None,
+    ) -> Any:
+        """Ask the supervisor to spawn the controller (idempotent).
+
+        The rail values apply only to a controller this call launches; None keeps the
+        controller's default. The reply carries the values the controller runs with.
+        """
+        values = {"rail_meters_per_rad": rail_meters_per_rad, "rail_total_stroke_m": rail_total_stroke_m}
+        return self.client.start({k: v for k, v in values.items() if v is not None}).result()
 
     def stop(self) -> Any:
         """Ask the supervisor to SIGTERM the controller (engages the brake)."""
@@ -289,12 +364,11 @@ def main() -> None:
         _run_self_test(args.host, args.port, args.self_test)
         return
 
-    command = build_controller_command(args.venv, args.root, args.channel, no_linear_rail=args.no_linear_rail)
-    controller = ControllerProcess(command)
+    controller = ControllerProcess(args.venv, args.root, args.channel, no_linear_rail=args.no_linear_rail)
     atexit.register(controller.stop_if_owned)
 
     server = portal.Server(args.port)
-    server.bind("start", lambda input_dict: controller.start())
+    server.bind("start", controller.start)
     server.bind("stop", lambda input_dict: controller.stop())
     server.bind("status", lambda input_dict: controller.status())
 
