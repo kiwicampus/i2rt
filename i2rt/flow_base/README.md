@@ -206,20 +206,21 @@ hard caps `1.0 / 1.0 / π / 1.0` (values outside `(0, cap]` raise `ValueError`).
   'lower_limit_triggered': False,
   'brake_on': False,
   'initialized': True,
-  'meters_per_rad': 0.015522,                       # m/rad, fixed
+  'meters_per_rad': 0.015522,                       # m/rad
 }
 ```
-`position.motor` / `velocity.motor` are the raw motor encoder readings (rad, rad/s). `position.linear` / `velocity.linear` are the corresponding linear quantities in m / m/s, derived from the fixed `RAIL_METERS_PER_RAD` in `linear_rail_controller.py`. Both are `None` until the rail has homed.
+`position.motor` / `velocity.motor` are the raw motor encoder readings (rad, rad/s). `position.linear` / `velocity.linear` are the corresponding linear quantities in m / m/s, derived from `meters_per_rad`. Both are `None` until the rail has homed.
 
 **Startup homing:**
 - The rail moves up at the homing speed until the upper limit switch triggers or 2 seconds have passed, then drives down to the lower limit switch.
 - The encoder is zeroed at the lower limit, so `position.motor = 0` and `position.linear = 0` at the bottom of travel.
-- `meters_per_rad` is the constant `RAIL_METERS_PER_RAD` (0.015522 m/rad, positive up), measured on the bench; the actuator is the same on every robot.
-- If the move down times out (default 30 s), initialization raises `RuntimeError` and the vehicle aborts rather than running unhomed.
+- `meters_per_rad` defaults to `RAIL_METERS_PER_RAD` (0.015522 m/rad, positive up), measured on the bench. Override it with `--rail-meters-per-rad`.
+- With `--rail-total-stroke-m <m>` the rail instead drives up to the upper limit switch, then down to the lower one, and computes `meters_per_rad` from that stroke. This replaces `--rail-meters-per-rad`.
+- If a move to a limit switch times out (default 30 s each), initialization raises `RuntimeError` and the vehicle aborts rather than running unhomed.
 
 **Important Notes:**
 - API velocity commands are physical units: `x`/`y`/`rail_vel` in m/s, `theta` in rad/s. The server converts the rail command to motor rad/s using `meters_per_rad`; only the gamepad's normalized sticks are scaled by the server's `max_vel` / `lift_max_vel_ms`. Homing speed remains motor rad/s.
-- Linear rail homes on initialization: a short move up, then down to the lower limit
+- Linear rail homes on initialization: a short move up (the full stroke with `--rail-total-stroke-m`), then down to the lower limit
 - Linear rail has limit switches that prevent movement beyond safe range
 - Velocity commands timeout after 0.25s of inactivity (safety feature)
 - Brake is automatically managed by the system (released on init, engaged on shutdown)

@@ -1,4 +1,4 @@
-"""Linear rail homing: a short move up, then down to the lower limit, with a fixed rad to metre ratio."""
+"""Linear rail homing: the short move with a configured ratio, and the full stroke that measures it."""
 
 from __future__ import annotations
 
@@ -37,10 +37,12 @@ class FakeRailMotor:
         self.pos = 0.0
 
 
-def _home(monkeypatch: pytest.MonkeyPatch, motor: FakeRailMotor, up_duration: float = 0.1) -> lrc.LinearRailController:
+def _home(
+    monkeypatch: pytest.MonkeyPatch, motor: FakeRailMotor, up_duration: float = 0.1, **kwargs: float
+) -> lrc.LinearRailController:
     monkeypatch.setattr(lrc, "set_brake_gpio", lambda engaged: None)
     monkeypatch.setattr(lrc, "HOMING_UP_DURATION", up_duration)
-    rail = lrc.LinearRailController(motor, rail_speed=14.0, auto_home=False)
+    rail = lrc.LinearRailController(motor, rail_speed=14.0, auto_home=False, **kwargs)
     motor.rail = rail
     rail._initialize_linear_rail()
     return rail
@@ -99,3 +101,49 @@ def test_metres_come_from_the_fixed_ratio_once_homed(monkeypatch: pytest.MonkeyP
     assert state["meters_per_rad"] == lrc.RAIL_METERS_PER_RAD == 0.015522
     assert state["position"]["linear"] == pytest.approx(0.50, abs=1e-4)
     assert state["velocity"]["linear"] == pytest.approx(2.0 * 0.015522)
+
+
+def test_a_configured_ratio_replaces_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    motor = FakeRailMotor()
+    rail = _home(monkeypatch, motor, meters_per_rad=0.02)
+    motor.pos = 10.0
+    assert rail.get_state()["position"]["linear"] == pytest.approx(0.2)
+
+
+class TravellingRailMotor(FakeRailMotor):
+    """Reads one angle while the upper limit is triggered and another at the lower limit."""
+
+    def __init__(self, theta_upper: float, theta_lower: float, upper_after: Optional[int] = 4):
+        super().__init__(upper_after=upper_after)
+        self._theta_upper = theta_upper
+        self._theta_lower = theta_lower
+
+    def get_state(self) -> SimpleNamespace:
+        if not self.zeroed:
+            self.pos = self._theta_lower if self.rail.lower_limit_triggered else self._theta_upper
+        return super().get_state()
+
+
+def test_a_total_stroke_drives_to_both_limits_and_measures_the_ratio(monkeypatch: pytest.MonkeyPatch) -> None:
+    motor = TravellingRailMotor(theta_upper=45.0, theta_lower=-5.0)
+    # The upper limit needs four commands 50 ms apart, longer than the short move up would last.
+    rail = _home(monkeypatch, motor, up_duration=0.01, meters_per_rad=0.02, total_stroke_m=1.0)
+    assert len([v for v in motor.velocities if v > 0]) == 4
+    assert motor.zeroed and rail.initialized
+    assert rail.meters_per_rad == pytest.approx(1.0 / 50.0)
+    rail = _home(monkeypatch, TravellingRailMotor(45.0, -5.0), meters_per_rad=0.02, total_stroke_m=0.5)
+    assert rail.meters_per_rad == pytest.approx(0.01), "the measured ratio wins over the configured one"
+
+
+def test_a_total_stroke_without_an_upper_limit_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    motor = TravellingRailMotor(45.0, -5.0, upper_after=None)
+    with pytest.raises(RuntimeError, match="moving up"):
+        _home(monkeypatch, motor, total_stroke_m=1.0, homing_timeout=0.2)
+    assert not motor.zeroed and motor.velocities[-1] == 0.0
+
+
+def test_limits_at_the_same_angle_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    motor = TravellingRailMotor(3.0, 3.0)
+    with pytest.raises(RuntimeError, match="calibration failed"):
+        _home(monkeypatch, motor, total_stroke_m=1.0)
+    assert not motor.zeroed

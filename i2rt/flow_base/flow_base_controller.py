@@ -916,6 +916,8 @@ class LinearRailVehicle(Vehicle):
         check_caster_steering: bool = True,
         state_callback: Optional[Callable[[], None]] = None,
         vehicle_max_jerk: Optional[Tuple[float, float, float]] = None,
+        rail_meters_per_rad: Optional[float] = None,
+        rail_total_stroke_m: Optional[float] = None,
     ):
         """
         Initialize LinearRailVehicle with optional linear rail lift module.
@@ -947,9 +949,16 @@ class LinearRailVehicle(Vehicle):
                 away. On a confirmed fault the base is ramped to a stop and caster_fault() is published.
                 See i2rt/flow_base/caster_steering_check.py.
             state_callback: Called by the control loop after every state update; see Vehicle.
+            rail_meters_per_rad: Rail travel per motor radian; None uses RAIL_METERS_PER_RAD
+            rail_total_stroke_m: Distance between the rail limit switches. When set, homing drives the
+                full stroke and measures the ratio, which replaces rail_meters_per_rad.
         """
-        # Reject a bad jerk limit here: past this point the constructor energises every motor.
+        # Reject bad arguments here: past this point the constructor energises every motor.
         _validated_max_jerk(vehicle_max_jerk)
+        if enable_linear_rail:
+            from i2rt.flow_base.linear_rail_controller import validate_rail_calibration
+
+            validate_rail_calibration(rail_meters_per_rad, rail_total_stroke_m)
         # Take the single-instance lock before opening CAN. Vehicle.__init__ also calls this, but only
         # from super().__init__() below -- by which point this constructor has already energized every
         # motor and released the rail brake. create_pid_file is idempotent for the same PID.
@@ -1075,6 +1084,8 @@ class LinearRailVehicle(Vehicle):
                     rail_speed=lift_max_vel,
                     auto_home=False,  # Don't auto home yet, initialize GPIO first
                     homing_timeout=homing_timeout,
+                    meters_per_rad=rail_meters_per_rad,
+                    total_stroke_m=rail_total_stroke_m,
                 )
 
                 # Initialize GPIO early, before starting homing
@@ -1229,6 +1240,10 @@ if __name__ == "__main__":
         """Base jerk limit on x and y, m/s^3. Lower values give softer starts and stops."""
         max_jerk_angular: float = 3.75
         """Base jerk limit on yaw, rad/s^3."""
+        rail_meters_per_rad: Optional[float] = None
+        """Linear rail travel per motor radian, m/rad. None uses RAIL_METERS_PER_RAD."""
+        rail_total_stroke_m: Optional[float] = None
+        """Distance between the rail limit switches, m. When set, homing drives the full stroke and measures the ratio, which replaces --rail-meters-per-rad."""
         check_caster_steering: bool = True
         """While moving, check the four steering motors are executing their commands. On a fault the base ramps to a stop and this exits 2. Cannot detect a wrong steering zero or STEERING_DIRECTION -- see the flow_base README."""
 
@@ -1269,6 +1284,8 @@ if __name__ == "__main__":
         usb_gpio_device=args.device,  # serial port for the USB-GPIO converter (x86)
         verify_motor_config=args.verify_motor_config,
         check_caster_steering=args.check_caster_steering,
+        rail_meters_per_rad=args.rail_meters_per_rad,
+        rail_total_stroke_m=args.rail_total_stroke_m,
     )
 
     # Register cleanup function to ensure brake is engaged on exit

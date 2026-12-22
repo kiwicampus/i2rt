@@ -481,3 +481,43 @@ def test_the_rail_vehicle_rejects_a_bad_jerk_limit_before_opening_the_chain(monk
     with pytest.raises(ValueError, match="max_jerk"):
         fbc.LinearRailVehicle(channel="can_test", auto_start=False, vehicle_max_jerk=(4.0, 4.0, 0.0))
     assert opened == []
+
+
+@pytest.mark.parametrize("name", ["rail_meters_per_rad", "rail_total_stroke_m"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_the_vehicle_rejects_bad_rail_values_before_opening_the_chain(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: float
+) -> None:
+    opened = []
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: opened.append(kwargs))
+    monkeypatch.setattr(fbc, "create_pid_file", opened.append)
+    with pytest.raises(ValueError, match=name.removeprefix("rail_")):
+        fbc.LinearRailVehicle(channel="can_test", auto_start=False, **{name: value})
+    assert opened == []
+
+
+def test_the_vehicle_passes_the_rail_values_to_the_controller(monkeypatch: pytest.MonkeyPatch) -> None:
+    from i2rt.flow_base import linear_rail_controller as lrc
+
+    received = {}
+
+    def capture(**kwargs: object) -> None:
+        received.update(kwargs)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: FakeChain())
+    monkeypatch.setattr(lrc, "initialize_brake_gpio", lambda: None)
+    monkeypatch.setattr(
+        lrc.SingleMotorControlInterface, "from_multi_motor_chain", classmethod(lambda *a, **k: object())
+    )
+    monkeypatch.setattr(lrc, "LinearRailController", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        fbc.LinearRailVehicle(
+            channel="can_test",
+            auto_start=False,
+            verify_motor_config=False,
+            rail_meters_per_rad=0.02,
+            rail_total_stroke_m=1.1,
+        )
+    assert received["meters_per_rad"] == 0.02
+    assert received["total_stroke_m"] == 1.1
