@@ -19,8 +19,6 @@ from i2rt.motor_drivers.utils import ReceiveMode
 from i2rt.robots import motor_chain_robot, utils
 from i2rt.robots.motor_chain_robot import MotorChainRobot
 from i2rt.robots.utils import (
-    GRIPPER_CLOG_FORCE,
-    GRIPPER_CLOG_RELEASE_FORCE,
     ArmType,
     GripperClogDetector,
     GripperType,
@@ -228,11 +226,32 @@ def feed(detector: GripperClogDetector, clock: FakeClock, eff: float, duration: 
     return clogged
 
 
-def test_gripper_type_values() -> None:
-    for gripper_type in [GripperType.CRANK_4310, GripperType.LINEAR_4310, GripperType.LINEAR_3507]:
-        assert gripper_type.get_gripper_max_vel() == 4.5
-        assert gripper_type.get_gripper_move_torque() == 1.5
-        assert gripper_type.get_gripper_hold_force() == 30.0
+MOTORISED_GRIPPERS = [g for g in GripperType if not g.is_teaching_handle and g != GripperType.NO_GRIPPER]
+
+
+def test_every_motorised_gripper_config_has_the_pos_force_section() -> None:
+    for gripper_type in MOTORISED_GRIPPERS:
+        assert gripper_type.get_pos_force_params(ARM) == dict(
+            max_vel=4.5,
+            move_torque=1.5,
+            hold_force=30.0,
+            friction_torque=0.3,
+            clog_force_threshold=20.0,
+            clog_release_threshold=10.0,
+            open_inset=0.01,
+        )
+
+
+def test_gripper_without_pos_force_section_is_rejected() -> None:
+    with pytest.raises(ValueError, match="no pos_force section"):
+        GripperType.NO_GRIPPER.get_pos_force_params(ARM)
+
+
+def test_clog_detector_thresholds_come_from_the_config_unless_overridden() -> None:
+    overridden = GripperClogDetector(GripperType.LINEAR_4310, ARM, clog_force_threshold=5.0)
+    assert overridden.clog_force_threshold == 5.0
+    assert overridden.clog_release_threshold == 10.0
+    for gripper_type in MOTORISED_GRIPPERS:
         detector = GripperClogDetector(gripper_type, ARM)
         assert detector.clog_force_threshold == 20.0
         assert detector.clog_release_threshold == 10.0
@@ -247,8 +266,9 @@ def test_linear_thresholds_match_effort_in_nm() -> None:
     for effort in (0.29, 0.15):
         force = GripperType.LINEAR_4310.effort_to_force(effort, current_angle=3.0, arm_type=ARM)
         assert force == pytest.approx(effort / LINEAR_NM_PER_N)
-    assert GRIPPER_CLOG_FORCE * LINEAR_NM_PER_N == pytest.approx(0.29, abs=0.005)
-    assert GRIPPER_CLOG_RELEASE_FORCE * LINEAR_NM_PER_N == pytest.approx(0.15, abs=0.005)
+    params = GripperType.LINEAR_4310.get_pos_force_params(ARM)
+    assert params["clog_force_threshold"] * LINEAR_NM_PER_N == pytest.approx(0.29, abs=0.005)
+    assert params["clog_release_threshold"] * LINEAR_NM_PER_N == pytest.approx(0.15, abs=0.005)
 
 
 def test_linear_hold_torque_is_position_independent() -> None:
@@ -590,7 +610,6 @@ def build_yam(monkeypatch: pytest.MonkeyPatch, **kwargs: object) -> RecordingCha
     return RecordingChain.last
 
 
-MOTORISED_GRIPPERS = [g for g in GripperType if not g.is_teaching_handle and g != GripperType.NO_GRIPPER]
 ARMS = [ArmType(name) for name in ArmType.available_arms() if name != ArmType.NO_ARM.value]
 
 
@@ -617,3 +636,29 @@ def test_get_yam_robot_mit_gripper_stays_out_of_pos_force(monkeypatch: pytest.Mo
     chain = build_yam(monkeypatch, gripper_control_mode=ControlMode.MIT)
     chain.set_control_mode.assert_not_called()
     chain.set_pos_force_limits.assert_not_called()
+
+
+def test_get_yam_robot_mit_gripper_keeps_the_force_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    from i2rt.robots import get_robot
+
+    seen: dict = {}
+    real = get_robot.MotorChainRobot
+
+    def spy(*args: object, **kwargs: object) -> MotorChainRobot:
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(get_robot, "MotorChainRobot", spy)
+    build_yam(monkeypatch, gripper_control_mode=ControlMode.MIT)
+    assert seen["limit_gripper_force"] == 50.0
+
+
+def test_a_pos_force_section_without_hold_force_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    params = dict(GripperType.LINEAR_4310.get_pos_force_params(ARM))
+    del params["hold_force"]
+    monkeypatch.setattr(GripperType, "get_pos_force_params", lambda self, arm_type: params)
+    with pytest.raises(ValueError, match="hold_force"):
+        build_yam(monkeypatch)
+    # an explicit limit stands in for the missing key
+    chain = build_yam(monkeypatch, gripper_hold_force=20.0)
+    assert chain.set_pos_force_limits.called

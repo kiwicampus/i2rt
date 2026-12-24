@@ -91,13 +91,9 @@ NUM_CASTERS = 4
 CHAIN_FLUSH_S = 0.05
 CHAIN_DRAIN_S = 0.02
 
-# Ramp-down after a caster fault. The deadline is derived per vehicle from max(max_vel / max_accel),
-# the time a full-speed axis needs to reach zero at its configured deceleration, times STOP_MARGIN --
-# so it bounds a *healthy* ramp for whatever limits the caller chose, while still guaranteeing the base
-# cannot keep moving if the OTG will not converge. A fixed cap could not do both: 2.0 s suits __main__'s
-# max_accel of (0.8, 0.8, 3.0), but the default Vehicle max_accel of (0.25, 0.25, 0.79) needs exactly
-# 2.0 s from 0.5 m/s, so the cap bit at the moment the ramp was finishing and set_neutral took the last
-# sliver of speed -- the abrupt drop _brake_to_stop exists to avoid. STOP_TIMEOUT_S remains the floor.
+# Caster fault ramp-down deadline: the time a full-speed axis needs to stop at its acceleration and
+# jerk limits, times STOP_MARGIN, so a healthy ramp of any vehicle always fits inside it.
+# STOP_TIMEOUT_S is the floor.
 STOP_VEL_EPS = 0.01
 STOP_TIMEOUT_S = 2.0
 STOP_MARGIN = 1.5
@@ -298,6 +294,16 @@ class FrameType(Enum):
     LOCAL = "local"
 
 
+def _validated_max_jerk(max_jerk: Optional[Tuple[float, float, float]]) -> Optional[np.ndarray]:
+    """The jerk limit as an array, or None when unlimited; raises unless every axis is positive."""
+    if max_jerk is None:
+        return None
+    jerk = np.array(max_jerk)
+    if not np.all(jerk > 0):
+        raise ValueError(f"max_jerk must be positive on every axis, got {max_jerk}")
+    return jerk
+
+
 class Vehicle(Robot):
     def __init__(
         self,
@@ -309,9 +315,12 @@ class Vehicle(Robot):
         verify_motor_config: bool = True,
         check_caster_steering: bool = True,
         state_callback: Optional[Callable[[], None]] = None,
+        max_jerk: Optional[Tuple[float, float, float]] = None,
     ):
         """
         Args:
+            max_jerk: Jerk limit per axis (m/s^3, m/s^3, rad/s^3), giving S-curve velocity ramps. None
+                leaves jerk unlimited, so acceleration steps on and off at max_accel.
             state_callback: Called with no arguments once per control cycle, after that cycle's command is
                 sent, e.g. to record state at the control rate (like MotorChainRobot's joint_state_saver).
                 Runs on the control thread (SCHED_FIFO, max priority), so keep it well under 1 / control_freq
@@ -332,6 +341,7 @@ class Vehicle(Robot):
         # which numpy resolves silently to a_max. --max-linear/--max-angular reach here from a CLI.
         if not np.all(self.max_accel > 0) or not np.all(self.max_vel > 0):
             raise ValueError(f"max_vel and max_accel must be positive on every axis, got {max_vel} and {max_accel}")
+        self.max_jerk = _validated_max_jerk(max_jerk)
         self.control_freq = control_freq
         self.control_period = 1.0 / control_freq
         # Only a chain we opened ourselves is ours to shut down in close(); a caller who handed us a
@@ -390,6 +400,8 @@ class Vehicle(Robot):
         self.otg_res = Result.Working
         self.otg_inp.max_velocity = self.max_vel
         self.otg_inp.max_acceleration = self.max_accel
+        if self.max_jerk is not None:
+            self.otg_inp.max_jerk = self.max_jerk
 
         # Runtime steering-motor check. The fault is latched by the control thread and published to
         # the main thread only once the base has been ramped to a stop -- see caster_fault().
@@ -409,7 +421,11 @@ class Vehicle(Robot):
         self._caster_fault_ready = threading.Event()
         self._stop_deadline = math.inf
         # How long a healthy ramp may take at *this* caller's limits; see STOP_TIMEOUT_S.
-        self._stop_budget = max(STOP_TIMEOUT_S, STOP_MARGIN * float(np.max(self.max_vel / self.max_accel)))
+        # A jerk limit adds max_accel / max_jerk to the time a full-speed axis needs to reach zero.
+        ramp_time = self.max_vel / self.max_accel
+        if self.max_jerk is not None:
+            ramp_time = ramp_time + self.max_accel / self.max_jerk
+        self._stop_budget = max(STOP_TIMEOUT_S, STOP_MARGIN * float(np.max(ramp_time)))
 
         self._state_callback = state_callback
         self._state_callback_logged_at = -math.inf
@@ -895,11 +911,13 @@ class LinearRailVehicle(Vehicle):
         homing_timeout: float = 30.0,
         enable_linear_rail: bool = True,
         control_freq: float = CONTROL_FREQ,
-        total_stroke_m: float = 1.0,
         usb_gpio_device: Optional[str] = None,
         verify_motor_config: bool = True,
         check_caster_steering: bool = True,
         state_callback: Optional[Callable[[], None]] = None,
+        vehicle_max_jerk: Optional[Tuple[float, float, float]] = None,
+        rail_meters_per_rad: Optional[float] = None,
+        rail_total_stroke_m: Optional[float] = None,
     ):
         """
         Initialize LinearRailVehicle with optional linear rail lift module.
@@ -907,6 +925,7 @@ class LinearRailVehicle(Vehicle):
         Args:
             vehicle_max_vel: Maximum velocity for vehicle base (x, y, theta)
             vehicle_max_accel: Maximum acceleration for vehicle base (x, y, theta)
+            vehicle_max_jerk: Jerk limit for vehicle base (x, y, theta); None leaves jerk unlimited
             lift_max_vel: Linear rail homing speed in motor rad/s (applied as
                 rail_speed * HOMING_SPEED_RATIO during homing); not a clip on user
                 rail velocity commands.
@@ -918,9 +937,6 @@ class LinearRailVehicle(Vehicle):
             homing_timeout: Timeout for homing procedure (seconds)
             enable_linear_rail: Whether to enable linear rail. If False, only base (8 motors) will be initialized.
             control_freq: Control loop frequency in Hz (drives the OTG period and CAN bandwidth check).
-            total_stroke_m: Physical stroke between the rail's upper and lower limit switches,
-                in meters. Used by the startup top-then-bottom calibration to derive
-                meters_per_rad from the motor encoder.
             usb_gpio_device: Serial device path for the USB-GPIO converter on x86 (e.g.
                 "/dev/ttyUSB0"). Ignored on a Raspberry Pi (native GPIO). When None, the
                 backend keeps its default (/dev/ttyUSB0 or the I2RT_USB_GPIO_PORT env var).
@@ -933,7 +949,16 @@ class LinearRailVehicle(Vehicle):
                 away. On a confirmed fault the base is ramped to a stop and caster_fault() is published.
                 See i2rt/flow_base/caster_steering_check.py.
             state_callback: Called by the control loop after every state update; see Vehicle.
+            rail_meters_per_rad: Rail travel per motor radian; None uses RAIL_METERS_PER_RAD
+            rail_total_stroke_m: Distance between the rail limit switches. When set, homing drives the
+                full stroke and measures the ratio, which replaces rail_meters_per_rad.
         """
+        # Reject bad arguments here: past this point the constructor energises every motor.
+        _validated_max_jerk(vehicle_max_jerk)
+        if enable_linear_rail:
+            from i2rt.flow_base.linear_rail_controller import validate_rail_calibration
+
+            validate_rail_calibration(rail_meters_per_rad, rail_total_stroke_m)
         # Take the single-instance lock before opening CAN. Vehicle.__init__ also calls this, but only
         # from super().__init__() below -- by which point this constructor has already energized every
         # motor and released the rail brake. create_pid_file is idempotent for the same PID.
@@ -1014,6 +1039,7 @@ class LinearRailVehicle(Vehicle):
             super().__init__(
                 max_vel=vehicle_max_vel,
                 max_accel=vehicle_max_accel,
+                max_jerk=vehicle_max_jerk,
                 channel=unified_motor_chain,  # Pass the unified motor chain
                 auto_start=auto_start,
                 control_freq=control_freq,
@@ -1058,7 +1084,8 @@ class LinearRailVehicle(Vehicle):
                     rail_speed=lift_max_vel,
                     auto_home=False,  # Don't auto home yet, initialize GPIO first
                     homing_timeout=homing_timeout,
-                    total_stroke_m=total_stroke_m,
+                    meters_per_rad=rail_meters_per_rad,
+                    total_stroke_m=rail_total_stroke_m,
                 )
 
                 # Initialize GPIO early, before starting homing
@@ -1139,8 +1166,7 @@ class LinearRailVehicle(Vehicle):
 
         Args:
             velocity: Target linear velocity in m/s (positive = up). Converted to motor
-                rad/s using the signed calibration factor meters_per_rad, so the sign
-                stays correct regardless of motor direction.
+                rad/s using the rail's meters_per_rad.
         """
         if self.linear_rail is None:
             logger.warning("Linear rail not available, ignoring velocity command")
@@ -1210,6 +1236,14 @@ if __name__ == "__main__":
         """Serial device for the USB-GPIO converter; REQUIRED with --linear-rail on x86. Ignored on a Raspberry Pi (native GPIO)."""
         verify_motor_config: bool = True
         """Check every motor's type (gear ratio), control mode and PMAX/VMAX/TMAX before opening the chain. A wrong control mode is written and saved to Flash; a wrong gear ratio means the wrong part is fitted and always refuses; wrong scaling is only reported, and blocks the launch on a steering motor."""
+        max_jerk_linear: float = 2.0
+        """Base jerk limit on x and y, m/s^3. Lower values give softer starts and stops."""
+        max_jerk_angular: float = 3.75
+        """Base jerk limit on yaw, rad/s^3."""
+        rail_meters_per_rad: Optional[float] = None
+        """Linear rail travel per motor radian, m/rad. None uses RAIL_METERS_PER_RAD."""
+        rail_total_stroke_m: Optional[float] = None
+        """Distance between the rail limit switches, m. When set, homing drives the full stroke and measures the ratio, which replaces --rail-meters-per-rad."""
         check_caster_steering: bool = True
         """While moving, check the four steering motors are executing their commands. On a fault the base ramps to a stop and this exits 2. Cannot detect a wrong steering zero or STEERING_DIRECTION -- see the flow_base README."""
 
@@ -1232,6 +1266,7 @@ if __name__ == "__main__":
 
     max_vel = np.array([1.0, 1.0, np.pi])
     max_accel = np.array([0.8, 0.8, 3.0])
+    max_jerk = np.array([args.max_jerk_linear, args.max_jerk_linear, args.max_jerk_angular])
     lift_max_vel = 14.0  # Linear rail homing speed (motor rad/s); not a clip on user commands
     lift_max_vel_ms = 0.5  # Gamepad stick -> linear rail velocity scaling (m/s)
 
@@ -1240,6 +1275,7 @@ if __name__ == "__main__":
     vehicle = LinearRailVehicle(
         vehicle_max_vel=max_vel,
         vehicle_max_accel=max_accel,
+        vehicle_max_jerk=max_jerk,
         lift_max_vel=lift_max_vel,
         channel=args.channel,
         auto_home=True,
@@ -1248,6 +1284,8 @@ if __name__ == "__main__":
         usb_gpio_device=args.device,  # serial port for the USB-GPIO converter (x86)
         verify_motor_config=args.verify_motor_config,
         check_caster_steering=args.check_caster_steering,
+        rail_meters_per_rad=args.rail_meters_per_rad,
+        rail_total_stroke_m=args.rail_total_stroke_m,
     )
 
     # Register cleanup function to ensure brake is engaged on exit

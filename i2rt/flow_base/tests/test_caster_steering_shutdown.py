@@ -427,3 +427,97 @@ def test_the_state_callback_also_runs_on_the_fault_exit_cycle(_fast_startup: Non
         assert callback.call_count == vehicle.update_state.call_count
     finally:
         vehicle.close()
+
+
+# --- jerk limit -------------------------------------------------------------------------------------
+
+
+def _velocity_ramp(vehicle: fbc.Vehicle, target: float, steps: int) -> np.ndarray:
+    """Step the vehicle's OTG toward an x velocity target and return the x velocity per cycle."""
+    vehicle.otg_inp.control_interface = fbc.ControlInterface.Velocity
+    vehicle.otg_inp.target_velocity = np.array([target, 0.0, 0.0])
+    out = []
+    for _ in range(steps):
+        vehicle.otg.update(vehicle.otg_inp, vehicle.otg_out)
+        vehicle.otg_out.pass_to_input(vehicle.otg_inp)
+        out.append(vehicle.otg_out.new_velocity[0])
+    return np.array(out)
+
+
+def test_a_jerk_limit_gives_a_continuous_acceleration_ramp() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(1.0, 1.0, 3.14), max_accel=(0.8, 0.8, 3.0), max_jerk=(4.0, 4.0, 15.0))
+    dt = vehicle.control_period
+    vel = _velocity_ramp(vehicle, 0.25, steps=int(1.0 / dt))
+    accel = np.diff(vel, prepend=0.0) / dt
+    jerk = np.diff(accel, prepend=0.0) / dt
+    assert vel[-1] == pytest.approx(0.25)
+    assert np.max(np.abs(accel)) <= 0.8 + 1e-6
+    assert np.max(np.abs(jerk)) <= 4.0 + 1e-3
+    # v / a + a / j = 0.3125 + 0.2 s to reach the target
+    assert np.argmax(vel >= 0.25 - 1e-6) * dt == pytest.approx(0.5125, abs=2 * dt)
+
+
+def test_without_a_jerk_limit_acceleration_steps_to_its_limit() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(1.0, 1.0, 3.14), max_accel=(0.8, 0.8, 3.0))
+    dt = vehicle.control_period
+    vel = _velocity_ramp(vehicle, 0.25, steps=10)
+    assert vel[0] / dt == pytest.approx(0.8)
+
+
+def test_the_stop_budget_includes_the_jerk_phase() -> None:
+    vehicle = _vehicle(FakeChain(), max_vel=(2.0, 2.0, 3.14), max_accel=(0.8, 0.8, 3.0), max_jerk=(4.0, 4.0, 15.0))
+    assert vehicle._stop_budget == pytest.approx(fbc.STOP_MARGIN * (2.0 / 0.8 + 0.8 / 4.0))
+
+
+def test_a_non_positive_jerk_limit_is_rejected() -> None:
+    with pytest.raises(ValueError, match="max_jerk"):
+        _vehicle(FakeChain(), max_jerk=(1.0, 0.0, 4.0))
+
+
+def test_the_rail_vehicle_rejects_a_bad_jerk_limit_before_opening_the_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened = []
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: opened.append(kwargs))
+    monkeypatch.setattr(fbc, "create_pid_file", lambda name: opened.append(name))
+    with pytest.raises(ValueError, match="max_jerk"):
+        fbc.LinearRailVehicle(channel="can_test", auto_start=False, vehicle_max_jerk=(4.0, 4.0, 0.0))
+    assert opened == []
+
+
+@pytest.mark.parametrize("name", ["rail_meters_per_rad", "rail_total_stroke_m"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_the_vehicle_rejects_bad_rail_values_before_opening_the_chain(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: float
+) -> None:
+    opened = []
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: opened.append(kwargs))
+    monkeypatch.setattr(fbc, "create_pid_file", opened.append)
+    with pytest.raises(ValueError, match=name.removeprefix("rail_")):
+        fbc.LinearRailVehicle(channel="can_test", auto_start=False, **{name: value})
+    assert opened == []
+
+
+def test_the_vehicle_passes_the_rail_values_to_the_controller(monkeypatch: pytest.MonkeyPatch) -> None:
+    from i2rt.flow_base import linear_rail_controller as lrc
+
+    received = {}
+
+    def capture(**kwargs: object) -> None:
+        received.update(kwargs)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(fbc, "DMChainCanInterface", lambda **kwargs: FakeChain())
+    monkeypatch.setattr(lrc, "initialize_brake_gpio", lambda: None)
+    monkeypatch.setattr(
+        lrc.SingleMotorControlInterface, "from_multi_motor_chain", classmethod(lambda *a, **k: object())
+    )
+    monkeypatch.setattr(lrc, "LinearRailController", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        fbc.LinearRailVehicle(
+            channel="can_test",
+            auto_start=False,
+            verify_motor_config=False,
+            rail_meters_per_rad=0.02,
+            rail_total_stroke_m=1.1,
+        )
+    assert received["meters_per_rad"] == 0.02
+    assert received["total_stroke_m"] == 1.1
