@@ -16,6 +16,7 @@ from i2rt.motor_drivers.dm_driver import (
     ReceiveMode,
 )
 from i2rt.motor_drivers.motor_check import run_startup_checks
+from i2rt.robots.command_curve import CommandCurveConfig
 from i2rt.robots.motor_chain_robot import MotorChainRobot, MotorCommandSample
 from i2rt.robots.robot import Robot
 from i2rt.robots.teaching_handle_robot import MotorlessCanChain, TeachingHandleRobot
@@ -331,6 +332,7 @@ def get_yam_robot(
     gripper_max_move_torque: Optional[float] = None,  # POS_FORCE torque cap while moving, Nm
     gripper_hold_force: Optional[float] = None,  # POS_FORCE force at the jaws when blocked, N
     gripper_kp_pos: Optional[float] = None,  # POS_FORCE firmware position gain (KP_APR)
+    command_curve: Optional[CommandCurveConfig] = None,  # smooths command_joint_state on a real "pd" arm
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -624,6 +626,7 @@ def get_yam_robot(
         joint_state_saver_factory=joint_state_saver_factory,
         motor_command_callback=motor_command_callback,
         set_realtime_and_pin_callback=set_realtime_and_pin_callback,
+        command_curve=command_curve,
     )
 
     if with_gripper:

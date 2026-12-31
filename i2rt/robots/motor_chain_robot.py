@@ -16,6 +16,7 @@ from i2rt.motor_drivers.dm_driver import (
     MotorInfo,
     PassiveEncoderInfo,
 )
+from i2rt.robots.command_curve import CommandCurve, CommandCurveConfig
 from i2rt.robots.four_bar import FourBarLinkage
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import (
@@ -115,6 +116,9 @@ class MotorChainRobot(Robot):
     # rebinds this from its ``transmissions`` argument. Declared on the class so the conversion is a
     # no-op by default and never an AttributeError; never mutated.
     _transmissions: Dict[int, FourBarLinkage] = {}
+    # Off unless ``__init__`` is given a ``command_curve``; ``_curve_commands`` is the command it speaks for.
+    _command_curve: Optional[CommandCurve] = None
+    _curve_commands: Optional["JointCommands"] = None
 
     def __init__(
         self,
@@ -157,6 +161,7 @@ class MotorChainRobot(Robot):
         motor_command_callback: Optional[Callable[["MotorCommandSample"], None]] = None,
         set_realtime_and_pin_callback: Optional[Callable[[int], None]] = None,
         enable_auto_recovery: Optional[bool] = None,  # None: inherit motor_chain's setting; True/False: override it
+        command_curve: Optional[CommandCurveConfig] = None,  # smooths command_joint_state between commands; None: off
     ) -> None:
         # Set up CPU pinning and real-time scheduling if requested
         if pinned_cpu is not None and set_realtime_and_pin_callback is not None:
@@ -327,6 +332,8 @@ class MotorChainRobot(Robot):
             self._joint_state_saver = None
 
         self._command_lock = threading.Lock()
+        if command_curve is not None:
+            self._command_curve = CommandCurve(command_curve, [] if gripper_index is None else [gripper_index])
         self._state_lock = threading.Lock()
         self._mcap_lock = threading.Lock()
         self._mcap_recorder: Optional[RobotMcapRecorder] = None
@@ -492,6 +499,13 @@ class MotorChainRobot(Robot):
         """
         with self._command_lock:
             joint_commands = copy.deepcopy(self._commands)
+            # The curve speaks only for the command it was fed: any other writer of the command wins.
+            curve_live = self._command_curve is not None and self._commands is self._curve_commands
+            curve_point = self._command_curve.sample(time.monotonic()) if curve_live else None
+        if curve_point is not None:
+            curve_pos = self._clip_robot_joint_pos_command(curve_point[0])
+            joint_commands.pos = self._joint_to_motor_pos(curve_pos)
+            joint_commands.vel = self._joint_to_motor_vel(curve_point[1])
         with self._state_lock:
             g = self._compute_gravity_compensation(self._joint_state)
             friction_comp = (
@@ -807,22 +821,32 @@ class MotorChainRobot(Robot):
             self._commands.kp = self._kp
             self._commands.kd = self._kd
 
-    def command_joint_state(self, joint_state: Dict[str, np.ndarray]) -> None:
+    def command_joint_state(self, joint_state: Dict[str, np.ndarray], stamp: Optional[float] = None) -> None:
         """Command the leader robot to a given state.
 
         Args:
             joint_state (Dict[str, np.ndarray]): The state to command the leader robot to.
+            stamp (Optional[float]): The sender's time for this command, in seconds on its own clock. Used
+                only with a command curve, which plays commands along their stamps; None is the arrival time.
         """
         pos = self._clip_robot_joint_pos_command(joint_state["pos"])
         vel = joint_state["vel"]
-        self._commands = JointCommands.init_all_zero(len(self.motor_chain))
-        kp = joint_state.get("kp", self._kp)
-        kd = joint_state.get("kd", self._kd)
+        robot_pos = self.remapper.to_robot_joint_pos_space(pos)
+        robot_vel = self.remapper.to_robot_joint_vel_space(vel)
+        # Built whole, then swapped in under the lock: the control loop never reads a half filled command.
+        commands = JointCommands.init_all_zero(len(self.motor_chain))
+        commands.pos = self._joint_to_motor_pos(robot_pos)
+        commands.vel = self._joint_to_motor_vel(robot_vel)
+        commands.kp = joint_state.get("kp", self._kp)
+        commands.kd = joint_state.get("kd", self._kd)
         with self._command_lock:
-            self._commands.pos = self._joint_to_motor_pos(self.remapper.to_robot_joint_pos_space(pos))
-            self._commands.vel = self._joint_to_motor_vel(self.remapper.to_robot_joint_vel_space(vel))
-            self._commands.kp = kp
-            self._commands.kd = kd
+            if self._command_curve is not None:
+                if self._commands is not self._curve_commands:
+                    # Another kind of command ran in between: the path before it is no guide to this one.
+                    self._command_curve.reset()
+                self._command_curve.push(robot_pos, robot_vel, time.monotonic(), stamp)
+                self._curve_commands = commands
+            self._commands = commands
 
     def zero_torque_mode(self) -> None:
         logger.info(f"Entering zero_torque_mode for {self}")
